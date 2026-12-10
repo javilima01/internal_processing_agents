@@ -9,4 +9,3 @@ __pycache__/
 # Tooling
 .ruff_cache/
 .matplotlib/
-metrics/

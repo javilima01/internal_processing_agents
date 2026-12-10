@@ -41,6 +41,17 @@ function stringify(value: unknown): string | undefined {
   }
 }
 
+function prettyToolResult(value: string | undefined): string | undefined {
+  if (!value) return value;
+  const text = value.trim();
+  if (!text.startsWith("{") && !text.startsWith("[")) return value;
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    return value;
+  }
+}
+
 function contentToText(content: unknown): string {
   if (typeof content === "string") return content.trim();
   if (Array.isArray(content)) {
@@ -185,7 +196,26 @@ function parseToolCalls(raw: RawRecord): RawRecord[] {
     ? raw.additional_kwargs.tool_calls
     : undefined;
   const extra = Array.isArray(additional) ? additional : [];
-  return [...direct, ...extra].filter(isRecord);
+
+  const seen = new Set<string>();
+  const calls: RawRecord[] = [];
+  for (const item of [...direct, ...extra]) {
+    if (!isRecord(item)) continue;
+    const callId = pickString(
+      item.id,
+      item.call_id,
+      item.tool_call_id,
+    );
+    const key =
+      callId ??
+      `${pickString(item.name, item.tool) ?? "tool"}:${JSON.stringify(
+        item.args ?? item.arguments ?? {},
+      )}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    calls.push(item);
+  }
+  return calls;
 }
 
 function toolCallDetails(
@@ -270,7 +300,7 @@ export function resultToEvents(
     if (!callId) continue;
     toolResults.set(
       callId,
-      contentToText(message.content) || undefined,
+      prettyToolResult(contentToText(message.content) || undefined),
     );
   }
 
@@ -281,9 +311,10 @@ export function resultToEvents(
     const role = messageRole(message);
     if (role !== "assistant") continue;
 
-    const messageId =
-      pickString(message.id, message.message_id) ??
-      `srv:${runId}:msg:${messageIndex}`;
+    const rawMessageId = pickString(message.id, message.message_id);
+    const messageId = rawMessageId
+      ? `srv:${runId}:msg:${rawMessageId}`
+      : `srv:${runId}:msg:${messageIndex}`;
     messageIndex += 1;
 
     const text = contentToText(message.content);
@@ -374,7 +405,9 @@ export function buildAgentRun(
         `srv:${runId}:started`,
         snapshot.startedAt,
         "running",
-        snapshot.status === "running" ? "Working on the email" : "Started",
+        snapshot.status === "running"
+          ? "Working on the email"
+          : "Agent processed the email",
       ),
     );
   }

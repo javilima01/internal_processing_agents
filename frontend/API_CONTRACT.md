@@ -1,277 +1,193 @@
-# Agent Console API Contract
+# Agent Console ↔ Backend Contract
 
-This is the contract the React console expects from the FastAPI backend. It is
-deliberately small: one inbox endpoint, one run timeline, a status endpoint,
-two controls (stop / redirect), and one SSE stream per run.
+The React console talks to the FastAPI control plane in `src/backend`. It does
+not hardcode agent names: the picker is populated from `GET /agents`, so every
+agent module discovered in `src/agents` appears automatically.
 
-If the backend routes differ, only `src/api/endpoints.ts` needs to change.
-Responses are normalized defensively (snake_case or camelCase, optional
-wrappers such as `{ "run": ... }`), but the shapes below are the recommended
-canonical form.
+- Default backend: `http://localhost:8000`
+- Local dev: Vite proxies `/agents` and `/health` (see `vite.config.ts`), so no
+  CORS is required while developing.
+- Deployed: set `VITE_API_BASE_URL=https://your-backend.example` and enable
+  CORS there.
 
-- Default base URL: `http://localhost:8000`
-- Configurable with `VITE_API_BASE_URL`
-- All payloads are JSON, except the event stream (`text/event-stream`)
+## Choosing an agent
+
+`GET /agents` returns the discovered top-level agents:
+
+```json
+[
+  {
+    "name": "default",
+    "description": "General internal-support agent that handles HR, IT and Procurement requests and selects tools dynamically.",
+    "source": "default.py"
+  },
+  {
+    "name": "orchestrator",
+    "description": "Main internal-support agent that plans multi-step requests, delegates subtasks to focused HR, IT or Procurement subagents, and combines the results.",
+    "source": "orchestrator.py"
+  },
+  {
+    "name": "router",
+    "description": "General internal-support agent that classifies each task as low, medium or high complexity and runs the default agent with a matching model.",
+    "source": "router.py"
+  },
+  {
+    "name": "topic",
+    "description": "General internal-support agent that classifies each task by topic and exposes only the HR, IT or Procurement tools it needs.",
+    "source": "topic.py"
+  }
+]
+```
+
+The composer renders these as an **Agent** picker and remembers the last choice
+in `localStorage` (`mailroom.agent`). Sending an email calls the selected agent's
+start endpoint. The response's `agent` field is stored on the run and shown in
+the chat header and sidebar.
+
+> The HR, IT and Procurement specialists in `src/agents/_subagent.py` are
+> internal helpers used by the orchestrator. They are not exposed by the
+> backend catalog, so they are not selectable directly. Add a top-level module
+> to `src/agents` if you want a directly selectable specialist.
+
+## Endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Health check |
+| `GET` | `/agents` | List discoverable agents |
+| `POST` | `/agents/{agent_name}/start` | Start the selected agent |
+| `GET` | `/agents/{run_id}/status` | Poll a run's status/result |
+| `POST` | `/agents/{run_id}/stop` | Stop a running agent |
+| `POST` | `/agents/{run_id}/redirect` | Send a new instruction |
+
+### Start an agent
+
+The console turns the email into a self-contained task message:
+
+```text
+You received this email in the internal support inbox.
+From: marta.silva@5uai.example
+To: agent@5uai.example
+Subject: Where is my September payroll?
+
+Hi — my September salary hasn't landed yet. Employee ID EMP-004.
+```
+
+Then it posts:
+
+```http
+POST /agents/router/start
+Content-Type: application/json
+
+{
+  "parameters": {
+    "message": "You received this email in the internal support inbox.\nFrom: ...\n\nHi — ..."
+  }
+}
+```
+
+Only `message` is sent. LangGraph agents reject unknown parameters, so the
+email envelope (from/to/subject/body) is kept locally by the console instead of
+being forwarded as extra keys.
+
+Response (`202`):
+
+```json
+{
+  "id": "6c2f...",
+  "agent": "router",
+  "status": "running",
+  "parameters": { "message": "..." },
+  "result": null,
+  "error": null,
+  "redirects": [],
+  "created_at": "2026-12-10T17:30:00Z",
+  "started_at": "2026-12-10T17:30:00Z",
+  "finished_at": null
+}
+```
+
+The UI creates its own email envelope (`mail_...`) and links it to this run id.
+
+### Poll status
+
+`GET /agents/{run_id}/status` returns the same run shape. The console polls
+every 1.2 s while a run is active (pending/running). Terminal statuses:
+`completed`, `failed`, `stopped`.
+
+This is the only progress channel the backend exposes today. There is no SSE
+endpoint, no run-list endpoint, and no intermediate tool-call stream. The
+console caches runs (including emails and synthesized timelines) in
+`localStorage` under `mailroom.live.runs.v1`, because the backend loses its
+in-memory run store on restart.
+
+### Stop
+
+```http
+POST /agents/{run_id}/stop
+```
+
+Returns the updated run. The console only offers **Stop** while the run is
+active; a `409` from the backend is surfaced as a dismissible notice.
+
+### Redirect
+
+```http
+POST /agents/{run_id}/redirect
+Content-Type: application/json
+
+{ "instruction": "Skip the equipment detail — just tell me who my manager is." }
+```
+
+Returns the updated run including the new entry in `redirects`. The timeline
+shows redirects and the follow-up answer once the run completes.
+
+## How results become a timeline
+
+The backend returns no event log, so the console synthesizes one from the run
+snapshot:
+
+1. A status marker from `started_at`.
+2. One redirect bubble per entry in `redirects`.
+3. On completion, the final graph state is parsed:
+   - `result.text` becomes the agent's reply.
+   - `result.messages` is scanned for assistant messages and `tool_calls`.
+   - Tool calls are matched to `tool` messages via `tool_call_id` and rendered
+     as expandable tool cards with arguments and results.
+   - Human and system messages are skipped (the email card already shows them).
+   - Generic agents whose result has no messages/text get a pretty-printed JSON
+     reply.
+4. A final completed/failed/stopped status marker.
+
+Consequences:
+
+- Tool calls and intermediate assistant messages appear when the run finishes,
+  not token-by-token.
+- Redirect acknowledgements are rendered as assistant messages only if the
+  agent's returned state includes them.
+- If the backend restarts and a cached active run 404s, the UI marks it
+  "Run unavailable" instead of polling forever.
 
 ## CORS
 
-The dev UI runs on `http://localhost:5173`. Add this to the FastAPI app:
+For local development the Vite proxy means no CORS middleware is needed. For a
+deployed frontend, add:
 
 ```python
 from fastapi.middleware.cors import CORSMiddleware
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=["https://your-frontend.example"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 ```
 
-## Core model
+## Adjusting routes
 
-```ts
-status = "queued" | "running" | "waiting" | "stopped" | "completed" | "error"
-
-Email {
-  id: string
-  from: string
-  to: string
-  subject: string
-  body: string
-  created_at: string        // ISO-8601
-}
-
-Run {
-  id: string
-  status: status
-  email: Email
-  created_at: string
-  updated_at: string
-  events: Event[]           // chronological timeline
-}
-```
-
-Only `queued`, `running` and `waiting` are considered active. Redirect is only
-offered for active runs; stop is available while active.
-
-### Event variants
-
-Every event has `id`, `at` (ISO-8601) and `type`.
-
-```jsonc
-// Agent started/finished, waiting, or stopped.
-{ "id": "evt_1", "at": "...", "type": "status", "status": "running",
-  "detail": "Reading the email" }
-
-// A complete agent message. `streaming` is optional (default false).
-{ "id": "msg_1", "at": "...", "type": "agent_message",
-  "content": "On it — pulling up your payroll record.", "streaming": false }
-
-// Tool started, then updated with the same call_id when it finishes.
-{ "id": "evt_2", "at": "...", "type": "tool_call", "call_id": "call_1",
-  "name": "get_employee_payroll",
-  "arguments": { "employee": "EMP-004", "month": "2026-09" },
-  "state": "running" }
-
-{ "id": "evt_3", "at": "...", "type": "tool_call", "call_id": "call_1",
-  "name": "get_employee_payroll", "arguments": {},
-  "state": "ok", "result": { "status": "paid", "net": 3537 } }
-
-// The user steered the agent.
-{ "id": "evt_4", "at": "...", "type": "redirect",
-  "content": "Keep it short and skip the invoice." }
-
-// A non-fatal or fatal runtime error worth showing in the timeline.
-{ "id": "evt_5", "at": "...", "type": "error",
-  "message": "The payroll service timed out." }
-```
-
-Notes:
-
-- `tool_result` events are also accepted for tool completions. They must carry
-  the matching `call_id`; the UI merges them into the existing tool card.
-- `result` can be any JSON value; objects are pretty-printed in the UI.
-- Extra event types are ignored gracefully.
-- Event ids make status/redirect/error events idempotent when SSE reconnects.
-  Tool results are merged by `call_id`; messages by message `id`.
-
-## Endpoints
-
-### `POST /api/agent/emails`
-
-Send an email into the simulated inbox. This creates and starts a run.
-
-Request:
-
-```json
-{
-  "from": "marta.silva@5uai.example",
-  "to": "agent@5uai.example",
-  "subject": "Where is my September payroll?",
-  "body": "Hi — my September salary hasn't landed yet. Employee ID EMP-004."
-}
-```
-
-Response `201`:
-
-```json
-{
-  "email": { "...": "the stored email" },
-  "run": { "...": "a full Run snapshot, usually status queued/running" }
-}
-```
-
-The result's `run.id` is used to select and stream the conversation. If the run
-is already active in the response, the UI also subscribes immediately.
-
-### `GET /api/agent/runs`
-
-Returns known runs, newest first, for the sidebar.
-
-```json
-{ "runs": [ { "...": "Run" } ] }
-```
-
-The list may omit `events` to stay lightweight; the UI hydrates the selected
-run with `GET /api/agent/runs/{id}` and preserves events it already has.
-
-### `GET /api/agent/runs/{run_id}`
-
-Returns one full `Run` (with the whole event timeline). Used when a conversation
-is opened, after SSE reconnects, and as the polling fallback.
-
-The response may be the run itself or `{ "run": Run }`.
-
-### `GET /api/agent/status`
-
-Lightweight agent status for the sidebar control card.
-
-```json
-{
-  "status": "running",
-  "run_id": "run_123",
-  "activity": "Calling get_employee_payroll",
-  "updated_at": "2026-12-10T17:42:11.000Z"
-}
-```
-
-`{ "status": "idle", "run_id": null }` when nothing is being processed. The UI
-falls back to deriving status from runs if this endpoint is unavailable.
-
-### `POST /api/agent/runs/{run_id}/stop`
-
-Stops the run. Return the updated full run (or `{ "run": Run }`):
-
-```json
-{
-  "run": {
-    "...": "Run",
-    "status": "stopped",
-    "events": [
-      "...",
-      { "id": "evt_stop", "at": "...", "type": "status",
-        "status": "stopped", "detail": "Stopped by you" }
-    ]
-  }
-}
-```
-
-If the run already finished, return its current snapshot (idempotent) or `409`.
-
-### `POST /api/agent/runs/{run_id}/redirect`
-
-Deliver a mid-run instruction to the agent. Only valid while the run is active.
-
-Request:
-
-```json
-{ "message": "Skip the invoice — just ask my manager first." }
-```
-
-Response — the updated full run (or `{ "run": Run }`) including a `redirect`
-event for the new instruction. The agent should also acknowledge it with an
-`agent_message` or adjust the next step.
-
-`409 Conflict` (with a JSON `detail`) is fine if the run already finished; the
-UI surfaces the message.
-
-### `GET /api/agent/runs/{run_id}/events` — SSE
-
-Server-Sent Events stream for one run. Set:
-
-```http
-Content-Type: text/event-stream
-Cache-Control: no-cache
-X-Accel-Buffering: no
-```
-
-Each event uses the event type as the SSE event name:
-
-```text
-event: status
-data: {"id":"evt_1","at":"2026-12-10T17:42:11Z","type":"status","status":"running","detail":"Reading the email"}
-
-event: agent_message
-data: {"id":"msg_1","at":"2026-12-10T17:42:12Z","type":"agent_message","content":"On it — pulling up the payroll record."}
-
-event: tool_call
-data: {"id":"evt_2","at":"2026-12-10T17:42:13Z","type":"tool_call","call_id":"call_1","name":"get_employee_payroll","arguments":{"employee":"EMP-004"},"state":"running"}
-
-event: tool_call
-data: {"id":"evt_3","at":"2026-12-10T17:42:14Z","type":"tool_call","call_id":"call_1","state":"ok","result":{"status":"paid"}}
-
-event: status
-data: {"id":"evt_4","at":"2026-12-10T17:42:15Z","type":"status","status":"completed","detail":"Reply sent"}
-```
-
-Accepted event names: `status`, `agent_message`, `assistant_message`,
-`agent_message_delta` (optional token streaming), `tool_call`, `tool_result`,
-`redirect`, `error`, `done`, `run_update`/`snapshot` (payload may be a full
-run), and the generic `message` event with a `type` field in the JSON.
-
-Replaying already-sent status/tool/redirect/error events on reconnect is safe:
-the UI dedupes them by id and merges tools by `call_id`. Prefer not to replay
-token deltas after reconnecting — send a final full `agent_message` (or a
-`snapshot` event) instead, otherwise tokens can be duplicated. The client's
-polling fallback (every 3s after an SSE error) also hydrates full snapshots.
-
-## Example FastAPI skeleton
-
-```python
-from fastapi import FastAPI
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
-
-app = FastAPI()
-
-class EmailIn(BaseModel):
-    sender: str = Field(default="you@5uai.example", alias="from")
-    to: str = "agent@5uai.example"
-    subject: str = ""
-    body: str = ""
-
-    model_config = {"populate_by_name": True}
-
-class RedirectIn(BaseModel):
-    message: str
-
-# POST /api/agent/emails          -> {"email": ..., "run": ...}
-# GET  /api/agent/runs           -> {"runs": [...]}
-# GET  /api/agent/runs/{id}      -> Run
-# GET  /api/agent/status         -> {"status": ..., "run_id": ..., "activity": ...}
-# POST /api/agent/runs/{id}/stop -> {"run": ...}
-# POST /api/agent/runs/{id}/redirect -> {"run": ...}
-# GET  /api/agent/runs/{id}/events -> StreamingResponse(media_type="text/event-stream")
-```
-
-## Client behavior that the backend can rely on
-
-- One SSE connection per active run (including background runs), so the
-  sidebar statuses stay live.
-- `GET /api/agent/runs/{id}` on conversation open and as a polling fallback
-  every 3s after an SSE error.
-- `GET /api/agent/runs` + `GET /api/agent/status` every 7s in live mode.
-- Redirect / stop requests wait for the JSON response; failures are shown as a
-  dismissible notice and drafts are kept.
+All paths live in [`src/api/endpoints.ts`](src/api/endpoints.ts). If the backend
+changes its routes, that is the only frontend file that needs updating. The
+mapper that turns backend run snapshots into the console's timeline lives in
+[`src/api/normalize.ts`](src/api/normalize.ts).

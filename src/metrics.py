@@ -22,7 +22,8 @@ import threading
 import time
 import traceback
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -545,6 +546,22 @@ class _RecordedAgent:
         return self.state
 
 
+def validate_judge_setup(judge_model: Any) -> None:
+    """Initialize the judge before starting a run, without generating answers."""
+    try:
+        AgentEvaluator(BaseAgent(), judge_model=judge_model)
+    except ModuleNotFoundError as exc:
+        raise ValueError(
+            f"Cannot initialize evaluation judge: missing dependency {exc.name!r}. "
+            "Install it in the active environment with: "
+            "python -m pip install -r requirements-eval.txt"
+        ) from exc
+    except Exception as exc:
+        raise ValueError(
+            f"Cannot initialize evaluation judge {judge_model!r}: {exc}"
+        ) from exc
+
+
 def execute_sample(
     cls: type[BaseAgent],
     case: dict[str, Any],
@@ -635,6 +652,74 @@ def execute_sample(
         record["model_calls"] = captured
         record["duration_seconds"] = time.perf_counter() - started
     return record
+
+
+def _run_samples(
+    agents: Mapping[str, type[BaseAgent]],
+    cases: Sequence[dict[str, Any]],
+    *,
+    samples: int,
+    concurrency: int,
+    on_result: Callable[[dict[str, Any]], None],
+    **options: Any,
+) -> bool:
+    """Run at most N samples at once; emit results only from the calling thread.
+
+    Return True when interrupted. Parallel runs stop submitting work and drain
+    started samples so their execution evidence, token usage and cost are saved.
+    """
+    jobs = (
+        (name, cls, case, attempt)
+        for name, cls in agents.items()
+        for case in cases
+        for attempt in range(1, samples + 1)
+    )
+
+    def execute(
+        job: tuple[str, type[BaseAgent], dict[str, Any], int],
+    ) -> dict[str, Any]:
+        name, cls, case, attempt = job
+        return execute_sample(cls, case, attempt, agent_name=name, **options)
+
+    if concurrency == 1:
+        for job in jobs:
+            on_result(execute(job))
+        return False
+
+    # Keep only N outstanding futures, rather than queueing the whole run.
+    # Cancellation can then prevent every sample that has not already started.
+    with ThreadPoolExecutor(
+        max_workers=concurrency, thread_name_prefix="benchmark"
+    ) as pool:
+        pending = set()
+
+        def fill_workers() -> None:
+            while len(pending) < concurrency:
+                job = next(jobs, None)
+                if job is None:
+                    break
+                pending.add(pool.submit(execute, job))
+
+        try:
+            fill_workers()
+            while pending:
+                done, _ = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+                for future in done:
+                    pending.remove(future)
+                    on_result(future.result())
+                fill_workers()
+        except KeyboardInterrupt:
+            print(
+                "Interrupted; stopping new samples and waiting for active samples to finish.",
+                file=sys.stderr,
+                flush=True,
+            )
+            for future in pending:
+                future.cancel()
+            for future in as_completed([f for f in pending if not f.cancelled()]):
+                on_result(future.result())
+            return True
+    return False
 
 
 def _pyplot() -> Any:
@@ -775,6 +860,9 @@ def write_chart(summary: dict[str, Any], path: Path, plt: Any) -> None:
                     )
         ax.set_title(title)
         ax.set_xticks(range(len(labels)), [label.replace("_", " ") for label in labels])
+        # All-NaN bars do not contribute data limits. Keep category coordinates
+        # valid so N/A labels cannot expand the layout far beyond the axes.
+        ax.set_xlim(-0.5, max(len(labels) - 0.5, 0.5))
         ax.tick_params(axis="x", labelrotation=20)
         ax.set_axisbelow(True)
         ax.grid(axis="y", alpha=0.25)
@@ -847,7 +935,7 @@ def write_task_token_chart(summary: dict[str, Any], path: Path, plt: Any) -> Non
                     fontsize=7,
                 )
     ax.set_yticks(range(len(case_ids)), case_ids, fontsize=8)
-    ax.invert_yaxis()
+    ax.set_ylim(max(len(case_ids) - 0.5, 0.5), -0.5)
     ax.set_xlabel("Mean agent total tokens per execution (input + output)")
     ax.set_title(
         f"Agent token use by task — {summary['run_id']}\nReported usage only; excludes judge tokens. See JSON for coverage."
@@ -906,6 +994,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_int,
         default=1,
         help="Independent samples per agent and case (default: 1).",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=_positive_int,
+        default=1,
+        help="Maximum simultaneous sample executions, including judging (default: 1).",
     )
     parser.add_argument(
         "--pass-k",
@@ -981,6 +1075,7 @@ def run_benchmark(
     plt: Any,
     prices: Mapping[str, Any],
 ) -> dict[str, Any]:
+    validate_judge_setup(args.judge_model)
     run_id = (
         args.run_id
         or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:8]
@@ -1005,6 +1100,7 @@ def run_benchmark(
             "judge_model": args.judge_model,
             "model_override": args.model,
             "samples": args.samples,
+            "concurrency": args.concurrency,
             "pass_k": sorted(set(args.pass_k)),
             "thresholds": {
                 name: thresholds.get(f"{name}_threshold", args.threshold)
@@ -1035,43 +1131,46 @@ def run_benchmark(
     records = []
     started = time.perf_counter()
     print(
-        f"Run {run_id}: {summary['config']['planned_executions']} executions → {output}",
+        f"Run {run_id}: {summary['config']['planned_executions']} executions "
+        f"(concurrency {args.concurrency}) → {output}",
         flush=True,
     )
     try:
         with (output / "traces.jsonl").open("x", encoding="utf-8") as traces:
-            for name, cls in agents.items():
-                for case in cases:
-                    for attempt in range(1, args.samples + 1):
-                        record = execute_sample(
-                            cls,
-                            case,
-                            attempt,
-                            run_id=run_id,
-                            agent_name=name,
-                            judge_model=args.judge_model,
-                            model=args.model,
-                            thresholds=thresholds,
-                            prices=prices,
-                            currency=args.currency,
-                        )
-                        traces.write(
-                            json.dumps(record, ensure_ascii=False, default=str) + "\n"
-                        )
-                        traces.flush()
-                        records.append(record)
-                        detail = (
-                            f": {record['error']['message']}" if record["error"] else ""
-                        )
-                        print(
-                            f"[{len(records)}/{summary['config']['planned_executions']}] {name} {case['case_id']} sample {attempt}: {record['status']}{detail}",
-                            flush=True,
-                        )
-        summary["status"] = (
-            "completed_with_errors"
-            if any(r["status"] == "error" for r in records)
-            else "completed"
-        )
+
+            def save_record(record: dict[str, Any]) -> None:
+                traces.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+                traces.flush()
+                records.append(record)
+                detail = f": {record['error']['message']}" if record["error"] else ""
+                print(
+                    f"[{len(records)}/{summary['config']['planned_executions']}] "
+                    f"{record['agent']} {record['case_id']} sample {record['attempt']}: "
+                    f"{record['status']}{detail}",
+                    flush=True,
+                )
+
+            interrupted = _run_samples(
+                agents,
+                cases,
+                samples=args.samples,
+                concurrency=args.concurrency,
+                on_result=save_record,
+                run_id=run_id,
+                judge_model=args.judge_model,
+                model=args.model,
+                thresholds=thresholds,
+                prices=prices,
+                currency=args.currency,
+            )
+        if interrupted:
+            summary["status"] = "interrupted"
+        else:
+            summary["status"] = (
+                "completed_with_errors"
+                if any(r["status"] == "error" for r in records)
+                else "completed"
+            )
     except KeyboardInterrupt:
         summary["status"] = "interrupted"
         print(
@@ -1079,8 +1178,10 @@ def run_benchmark(
             file=sys.stderr,
         )
     finally:
+        case_order = {case["case_id"]: index for index, case in enumerate(cases)}
         for name in agents:
             samples = [r for r in records if r["agent"] == name]
+            samples.sort(key=lambda r: (case_order[r["case_id"]], r["attempt"]))
             data = {"overall": summarize(samples, summary["config"]["pass_k"])}
             for field, key in (
                 ("difficulty", "by_difficulty"),

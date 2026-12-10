@@ -7,8 +7,10 @@ import json
 import math
 import sys
 import tempfile
+import threading
 import types
 import unittest
+import warnings
 from pathlib import Path
 from unittest.mock import patch
 
@@ -69,6 +71,12 @@ class _OtherAgent(_ScriptedAgent):
 
 
 class MetricsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Load plotting extensions before patch.dict(sys.modules); NumPy's
+        # native extension cannot be unloaded and imported again in Python 3.14.
+        metrics._pyplot()
+
     def setUp(self):
         modules = {
             "deepeval": types.ModuleType("deepeval"),
@@ -368,6 +376,8 @@ class MetricsTests(unittest.TestCase):
                     "test",
                     "--samples",
                     "3",
+                    "--concurrency",
+                    "3",
                     "--pass-k",
                     "1",
                     "2",
@@ -398,6 +408,7 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual(len(records), 12)
             self.assertEqual(len({r["thread_id"] for r in records}), 12)
             self.assertEqual(summary["status"], "completed_with_errors")
+            self.assertEqual(summary["config"]["concurrency"], 3)
             saved = json.loads((output / "summary.json").read_text())
             a, b = [saved["agents"][name] for name in ("scripted", "other")]
             self.assertEqual(a["overall"]["tokens"]["total_tokens"], 282)
@@ -425,7 +436,12 @@ class MetricsTests(unittest.TestCase):
 
     def test_cli_rejects_invalid_k_and_run_path_before_executing(self):
         available = {"scripted": _ScriptedAgent}
-        for extra in (["--samples", "1", "--pass-k", "2"], ["--run-id", "../escape"]):
+        for extra in (
+            ["--samples", "1", "--pass-k", "2"],
+            ["--run-id", "../escape"],
+            ["--concurrency", "0"],
+            ["--concurrency", "-1"],
+        ):
             with patch.object(metrics, "discover_agents", return_value=available):
                 with (
                     contextlib.redirect_stderr(io.StringIO()),
@@ -435,6 +451,236 @@ class MetricsTests(unittest.TestCase):
                         ["--agents", "scripted", "--judge-model", "test", *extra]
                     )
                 self.assertEqual(exc.exception.code, 2)
+
+    def test_parallel_samples_are_bounded_and_keep_token_recorders_isolated(self):
+        barrier = threading.Barrier(3)
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        instances = []
+
+        class ConcurrentAgent(BaseAgent):
+            def invoke(self, input, **kwargs):
+                nonlocal active, peak
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                    instances.append(self)
+                try:
+                    barrier.wait(timeout=5)
+                    n = int(input)
+                    responses = [
+                        AIMessage(
+                            content=f"classify {n}",
+                            usage_metadata={
+                                "input_tokens": n,
+                                "output_tokens": 1,
+                                "total_tokens": n + 1,
+                            },
+                            response_metadata={"model_name": "classifier"},
+                        ),
+                        AIMessage(
+                            content=f"answer {n}",
+                            usage_metadata={
+                                "input_tokens": 2 * n,
+                                "output_tokens": 2,
+                                "total_tokens": 2 * n + 2,
+                            },
+                            response_metadata={"model_name": "worker"},
+                        ),
+                    ]
+                    model = FakeMessagesListChatModel(responses=responses)
+                    model.invoke("Classify")
+                    final = model.invoke(input)
+                    return {"messages": [HumanMessage(content=input), final]}
+                finally:
+                    with lock:
+                        active -= 1
+
+        cases = [
+            {
+                **self.case,
+                "case_id": f"hr.jsonl:{n}",
+                "entry": {"task": str(n), "result": f"answer {n}"},
+            }
+            for n in range(1, 4)
+        ]
+        records, writer_threads = [], []
+
+        def save(record):
+            records.append(record)
+            writer_threads.append(threading.get_ident())
+
+        interrupted = metrics._run_samples(
+            {"first": ConcurrentAgent, "second": ConcurrentAgent},
+            cases,
+            samples=1,
+            concurrency=3,
+            on_result=save,
+            run_id="parallel",
+            judge_model="test",
+            model=None,
+            thresholds={"threshold": 7},
+            prices=self.prices,
+            currency="USD",
+        )
+        self.assertFalse(interrupted)
+        self.assertEqual(peak, 3)
+        self.assertEqual(len(records), 6)
+        self.assertEqual(len({id(agent) for agent in instances}), 6)
+        self.assertEqual(len({r["thread_id"] for r in records}), 6)
+        self.assertEqual(set(writer_threads), {threading.get_ident()})
+        for record in records:
+            n = int(record["entry"]["task"])
+            self.assertEqual(record["status"], "passed", record["error"])
+            self.assertEqual(record["tokens"]["model_calls"], 2)
+            self.assertEqual(record["tokens"]["total_tokens"], 3 * n + 3)
+            self.assertAlmostEqual(
+                record["cost"]["estimated_cost"], (7 * n + 10) / 1_000_000
+            )
+            self.assertEqual(record["actual_result"], f"answer {n}")
+        self.assertIsNone(metrics._usage_callback.get())
+
+    def test_parallel_interrupt_drains_active_samples_and_saves_partial_run(self):
+        template = self.sample()
+        barrier = threading.Barrier(3)
+        release = threading.Event()
+        started = []
+        lock = threading.Lock()
+
+        def execute(cls, case, attempt, **kwargs):
+            with lock:
+                started.append(case["case_id"])
+            barrier.wait(timeout=5)
+            if not release.wait(timeout=5):
+                raise TimeoutError("Test did not release running samples")
+            return {
+                **template,
+                **case,
+                "attempt": attempt,
+                "agent": kwargs["agent_name"],
+            }
+
+        def interrupt(*args, **kwargs):
+            barrier.wait(timeout=5)
+            release.set()
+            raise KeyboardInterrupt
+
+        cases = [{**self.case, "case_id": f"hr.jsonl:{n}"} for n in range(1, 5)]
+        with tempfile.TemporaryDirectory() as directory:
+            args = metrics.build_parser().parse_args(
+                [
+                    "--judge-model",
+                    "test",
+                    "--concurrency",
+                    "2",
+                    "--output-dir",
+                    directory,
+                    "--run-id",
+                    "interrupted",
+                ]
+            )
+            with (
+                patch.object(metrics, "execute_sample", side_effect=execute),
+                patch.object(metrics, "wait", side_effect=interrupt),
+                patch.object(metrics, "write_chart"),
+                patch.object(metrics, "write_task_token_chart"),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                summary = metrics.run_benchmark(
+                    args,
+                    {"scripted": _ScriptedAgent},
+                    cases,
+                    [],
+                    None,
+                    self.prices,
+                )
+            self.assertEqual(len(started), 2)
+            self.assertEqual(summary["status"], "interrupted")
+            self.assertEqual(summary["config"]["planned_executions"], 4)
+            self.assertEqual(summary["agents"]["scripted"]["overall"]["executions"], 2)
+            output = Path(directory) / "interrupted"
+            traces = [
+                json.loads(line)
+                for line in (output / "traces.jsonl").read_text().splitlines()
+            ]
+            self.assertEqual(len(traces), 2)
+            self.assertEqual({r["case_id"] for r in traces}, set(started))
+            self.assertTrue(all(r["tokens"]["total_tokens"] == 47 for r in traces))
+            self.assertEqual(
+                json.loads((output / "summary.json").read_text())["status"],
+                "interrupted",
+            )
+
+    def test_missing_judge_dependency_fails_once_before_run_creation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = metrics.build_parser().parse_args(
+                [
+                    "--judge-model",
+                    "claude-opus-5-5",
+                    "--output-dir",
+                    directory,
+                    "--run-id",
+                    "must-not-start",
+                    "--samples",
+                    "5",
+                ]
+            )
+            missing = ModuleNotFoundError("No module named 'litellm'", name="litellm")
+            with (
+                patch.object(
+                    metrics, "AgentEvaluator", side_effect=missing
+                ) as evaluator,
+                patch.object(_ScriptedAgent, "invoke") as invoke,
+                self.assertRaisesRegex(
+                    ValueError, "missing dependency 'litellm'.*requirements-eval.txt"
+                ),
+            ):
+                metrics.run_benchmark(
+                    args,
+                    {"scripted": _ScriptedAgent},
+                    [self.case],
+                    [],
+                    None,
+                    {},
+                )
+            evaluator.assert_called_once()
+            invoke.assert_not_called()
+            self.assertFalse((Path(directory) / "must-not-start").exists())
+
+    def test_charts_handle_all_missing_tokens_and_costs_without_layout_warning(self):
+        record = self.sample("judge-error")
+        record["tokens"] = metrics.collect_token_usage(None)
+        record["cost"] = metrics.price_tokens(record["tokens"], {}, "USD")
+        stats = metrics.summarize([record], [1, 3])
+        data = {
+            "overall": stats,
+            "by_difficulty": {"low": stats, "medium": stats},
+            "by_dataset": {
+                name: stats
+                for name in (
+                    "hr.jsonl",
+                    "it.jsonl",
+                    "procurement.jsonl",
+                    "combined.jsonl",
+                )
+            },
+            "by_task": {f"hr.jsonl:{i}": stats for i in range(1, 5)},
+        }
+        summary = {
+            "run_id": "missing-usage",
+            "status": "completed_with_errors",
+            "config": {"pass_k": [1, 3], "currency": "USD"},
+            "agents": {
+                name: data for name in ("default", "topic", "orchestrator", "router")
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory, warnings.catch_warnings():
+            warnings.filterwarnings("error", message="constrained_layout.*")
+            plt = metrics._pyplot()
+            metrics.write_chart(summary, Path(directory) / "chart.png", plt)
+            metrics.write_task_token_chart(summary, Path(directory) / "tokens.png", plt)
 
 
 if __name__ == "__main__":

@@ -1,2 +1,4 @@
 deepeval>=4.3.7,<5
+# DeepEval routes Claude and other non-OpenAI judges through LiteLLM.
+litellm>=1.80,<2
 matplotlib>=3.9,<4

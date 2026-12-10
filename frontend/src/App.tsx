@@ -167,14 +167,13 @@ export default function App() {
     window.location.reload();
   }, []);
 
-  const backendTarget = API_BASE_URL || "the local backend via the Vite proxy";
   const connectionNotice =
     MODE === "live" &&
     mailroom.connection === "offline" &&
     !mailroom.notice
       ? {
           kind: "error" as const,
-          text: `Live backend unreachable at ${backendTarget}. Retrying — check that FastAPI is running${API_BASE_URL ? " and that CORS allows this origin" : ""}.`,
+          text: `Live backend unreachable${API_BASE_URL ? ` at ${API_BASE_URL}` : " (Vite proxy → localhost:8000)"}. Retrying — check that FastAPI is running${API_BASE_URL ? " and that CORS allows this origin" : ""}.`,
         }
       : null;
   const activeNotice = mailroom.notice ?? connectionNotice;

@@ -1,35 +1,36 @@
 # 5uai Mailroom Console
 
-A chat-style control room for the email-processing agent. Write an email, send
-it into the simulated inbox, watch the agent work step by step, steer it with a
-redirect, or stop it at any time.
+A chat-style control room for the email-processing agents. Write an email,
+choose which agent should handle it, watch the run, steer it with a redirect, or
+stop it at any time.
 
-Built with React 19 + TypeScript + Vite. No UI framework, no backend code — it
-talks to the FastAPI service through a small, documented contract.
+Built with React 19 + TypeScript + Vite. The backend is the FastAPI control
+plane in [`src/backend`](../src/backend).
 
 ![Console layout](docs/screenshot.png)
 
-> The screenshot is generated from the built-in demo. You can run the same
-> interface against the real backend with one toggle.
-
 ## Features
 
-- **Email composer** — From / To / Subject / Body, `⌘`/`Ctrl` + `Enter` to send.
-- **Live run timeline** — email, agent messages (with token streaming support),
-  expandable tool calls with arguments and results, status markers and errors.
-- **Agent status** — running / waiting / stopped / completed / error, plus the
-  current activity and active run, polled from `/api/agent/status`.
-- **Stop** — from the chat header or the agent card; updates the status chip and
-  timeline immediately.
+- **Agent picker** — populated from `GET /agents`, so every top-level agent
+  discovered in `src/agents` appears automatically (`default`, `orchestrator`,
+  `router`, `topic`, ...). The last selection is remembered.
+- **Email composer** — From / To / Subject / Body, `⌘`/`Ctrl` + `Enter` to
+  send. The email becomes the agent's task message.
+- **Live run timeline** — email, agent messages, expandable tool calls with
+  arguments/results, redirects, status markers and errors.
+- **Agent status** — running / queued / stopped / completed / error, with the
+  current activity and active run.
+- **Stop** — from the chat header or the agent card.
 - **Redirect** — a dedicated "Redirect" mode in the composer that sends a live
-  instruction to the running agent. Only enabled while a run is active.
-- **Multiple conversations** — every email becomes a run in the sidebar; active
-  background runs keep streaming and updating their status.
-- **SSE streaming** — per-run `EventSource` subscription with an automatic
-  polling fallback and server status polling.
-- **Demo mode** — a full browser-side simulation (with seeded runs, streaming,
-  redirects and stop) so the UI works before the backend is ready.
-- **Responsive** — sidebar becomes a drawer on small screens.
+  instruction to the running agent.
+- **Multiple conversations** — every email becomes a run in the sidebar with
+  its agent shown next to it.
+- **Polling integration** — the console polls each active run (the backend has
+  no event stream), caches runs locally, and recovers gracefully if the backend
+  restarts.
+- **Demo mode** — a full browser-side simulation with seeded runs, streaming,
+  redirects and stop, so the UI works without the backend.
+- **Responsive** — the sidebar becomes a drawer on small screens.
 
 ## Quick start
 
@@ -42,52 +43,69 @@ npm run dev
 ```
 
 Open <http://localhost:5173>. The app starts in **Demo** mode with two
-historical runs, so you can send an email and watch the simulation right away.
-The demo persists runs in `localStorage`; use **Reset demo** in the sidebar to
-clear them.
+historical runs.
 
-### Talking to the FastAPI backend
+### Talking to the real backend
 
-1. Start the backend on `http://localhost:8000` (see
-   [API_CONTRACT.md](API_CONTRACT.md)).
-2. Enable CORS for `http://localhost:5173` (snippet in the contract).
-3. Flip the **Demo / Live** switch in the top bar — the app reloads into live
-   mode.
+1. Start the backend:
 
-Or make live the default:
+   ```bash
+   cd src/backend
+   .venv/bin/uvicorn app.main:app --reload --port 8000
+   ```
+
+2. Flip the **Demo / Live** switch in the top bar.
+
+That's it. Vite proxies `/agents` and `/health` to `http://localhost:8000`, so
+no CORS setup is needed locally. The agent picker then shows the live catalog.
+
+For a deployed backend, set an absolute URL and enable CORS:
 
 ```bash
 cp .env.example .env
 # .env
-VITE_API_BASE_URL=http://localhost:8000
+VITE_API_BASE_URL=https://your-backend.example
 VITE_USE_MOCK=false
 npm run dev
 ```
 
 The runtime mode is stored in `localStorage` (`mailroom.mode`) and can also be
-forced with `?mode=live` or `?mode=demo` in the URL. The API client is created
-once at boot, so changing modes reloads the page.
+forced with `?mode=live` or `?mode=demo`.
 
-## Backend contract
+## Choosing an agent
 
-The full request/response and SSE specification lives in
-[**API_CONTRACT.md**](API_CONTRACT.md). The short version:
+The composer has an **Agent** row above the fields. It lists exactly what the
+backend reports from `GET /agents`; each option's description is shown beside
+the row. Emails are sent to that agent via
+`POST /agents/{agent_name}/start`, and the run keeps track of which agent
+handled it (shown in the header and sidebar).
+
+The HR, IT and Procurement specialists are internal subagents of the
+orchestrator. They are not top-level agents in the backend catalog, so they are
+not directly selectable. To add a directly selectable specialist, add a new
+top-level module in `src/agents`; it will appear in the picker automatically.
+
+Everything about the contract — request shapes, polling, result parsing, and
+limitations — is documented in [**API_CONTRACT.md**](API_CONTRACT.md).
+
+## Backend API at a glance
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `POST` | `/api/agent/emails` | Send an email, create a run |
-| `GET` | `/api/agent/runs` | List runs for the sidebar |
-| `GET` | `/api/agent/runs/{id}` | Full run + timeline |
-| `GET` | `/api/agent/runs/{id}/events` | SSE event stream |
-| `GET` | `/api/agent/status` | Agent status snapshot |
-| `POST` | `/api/agent/runs/{id}/stop` | Stop a run |
-| `POST` | `/api/agent/runs/{id}/redirect` | Send a redirect |
+| `GET` | `/agents` | List discovered agents |
+| `POST` | `/agents/{agent_name}/start` | Start the selected agent |
+| `GET` | `/agents/{run_id}/status` | Poll status/result |
+| `POST` | `/agents/{run_id}/stop` | Stop a run |
+| `POST` | `/agents/{run_id}/redirect` | Send a new instruction |
+
+The backend keeps runs in memory and has no run-list endpoint, so the console
+caches email envelopes and timelines in `localStorage`
+(`mailroom.live.runs.v1`). Active runs are polled every 1.2 s. When a run
+finishes, its LangGraph messages and tool calls are rendered into the timeline;
+see `src/api/normalize.ts`.
 
 All endpoint paths are centralized in
-[`src/api/endpoints.ts`](src/api/endpoints.ts). Responses are normalized
-tolerantly (snake_case/camelCase, optional `{ "run": ... }` wrappers), so small
-naming differences are easy to absorb. If the backend team chooses entirely
-different routes, update that one file.
+[`src/api/endpoints.ts`](src/api/endpoints.ts).
 
 ## Scripts
 
@@ -102,34 +120,36 @@ npm run preview    # preview the production build
 
 ```text
 frontend/
-├── API_CONTRACT.md          # contract for the FastAPI team
+├── API_CONTRACT.md          # real backend contract + mapping notes
+├── vite.config.ts           # Vite proxy to localhost:8000
 ├── src/
 │   ├── api/
-│   │   ├── client.ts        # fetch + EventSource client for the live backend
+│   │   ├── client.ts        # live control-plane client + polling subscriber
 │   │   ├── endpoints.ts     # all HTTP paths in one place
+│   │   ├── normalize.ts     # backend run snapshots -> timeline events
+│   │   ├── agents.ts        # offline fallback catalog
 │   │   ├── mock.ts          # in-browser agent simulation
-│   │   ├── demoData.ts      # seeded runs + demo scenarios
-│   │   └── normalize.ts     # tolerant response/event parsing
+│   │   └── demoData.ts      # seeded runs + demo scenarios
 │   ├── components/          # header, sidebar, timeline, composer, ...
 │   ├── hooks/
-│   │   ├── useMailroom.ts   # run list, streams, status, stop/redirect actions
+│   │   ├── useMailroom.ts   # agents/runs state, polling, stop/redirect
 │   │   └── useAutoGrow.ts
 │   ├── lib/                 # run store reducer, status helpers, formatting
 │   ├── App.tsx
 │   ├── styles.css
-│   └── types.ts             # Email / Run / Event / API types
+│   └── types.ts             # Email / Run / Event / Agent / API types
 └── ...
 ```
 
 ## Notes and assumptions
 
-- The agent is modeled as processing a queue of email runs. Several runs can be
-  active from the UI's perspective; one SSE connection is kept per active run.
-- A redirect is a message to the current run, not a new email. The backend can
-  treat it as a steering instruction to the agent loop.
-- Redirect and stop responses are expected to include the updated run (or a
-  `{ "run": ... }` wrapper). If they do not, the UI still preserves local events
-  and the SSE stream can deliver the update.
-- "Stop" is terminal in this UI. There is intentionally no resume button; send a
-  new email to start a new run.
+- The backend exposes only final results, not token-level or tool-level
+  streaming. While a run is active the UI shows its status; tool cards and
+  assistant messages are synthesized from the final graph state.
+- The email envelope (from/to/subject/body) is browser-side metadata. The agent
+  receives only the composed `message`.
+- Redirects follow the backend semantics: they are delivered to the running
+  agent and may be processed as follow-up turns.
+- "Stop" is terminal. There is intentionally no resume button; send a new email
+  to start a new run.
 - The demo backend is a simulation only; it is not imported in live mode.

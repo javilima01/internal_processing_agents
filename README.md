@@ -341,7 +341,8 @@ python -m src.metrics --list-agents
 python -m src.metrics \
   --agents default topic orchestrator \
   --judge-model gpt-5.4 \
-  --samples 5 --pass-k 1 3 5
+  --samples 5 --pass-k 1 3 5 \
+  --concurrency 4
 ```
 
 All four JSONL datasets run by default. To select a subset, add
@@ -351,12 +352,24 @@ cases **per dataset**, or `--model openai:gpt-5.5` to pass a model to each
 agent (routing agents may still select worker models).
 `python src/metrics.py` also works. Judge models can instead be selected
 with `EVAL_JUDGE_MODEL` in the environment or `.env`.
+Claude judges use LiteLLM, included in `requirements-eval.txt`; for example,
+`--judge-model claude-opus-5-5` with the judge provider's credentials configured.
+The runner initializes the judge before creating the run directory or invoking
+agents. Missing dependencies and invalid judge setup exit once with a clear
+error, rather than producing the same setup failure for every sample. This
+startup check does not send model requests or verify remote credentials.
 
 A sample passes when **all six** evaluator scores meet `--threshold` (default
 7/10). Per-metric options such as `--grounding-threshold 9` override it.
 Dataset `tools` become `expected_tools`; difficulty comes from `complexity`.
 Each sample creates a fresh agent instance and conversation. Shared external
 stores and module-level tool state are not reset.
+`--concurrency N` runs up to N samples in parallel across the selected work;
+each slot includes agent execution and judging. It defaults to 1 (sequential).
+Each sample has its own evaluator and token recorder. JSONL records are written
+as samples finish, so their order can differ from dataset order; the agent,
+case ID and attempt identify each record. Summaries and charts retain dataset
+task order. Concurrency is recorded in `summary.json`.
 
 For each task, pass@k is estimated as `1 - C(n-c,k)/C(n,k)`, where `n` is the
 number of samples and `c` the number passing. These estimates are averaged
@@ -366,6 +379,8 @@ these errors and exit 1. Low scores alone exit 0; add `--fail-on-failure` to
 exit 1 for low scores too. Invalid arguments exit 2. Ctrl-C saves completed
 samples and partial charts, then exits 130; partial pass@k summaries report
 how many tasks had enough samples for each k.
+For concurrent runs, Ctrl-C stops new work and waits for active samples to
+finish before saving the partial summary, including their tokens and costs.
 
 Artifacts include:
 

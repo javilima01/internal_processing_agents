@@ -23,10 +23,11 @@ function connectionTitle(
   if (mode === "demo") {
     return "Demo mode: the agent is simulated locally in your browser.";
   }
+  const target = API_BASE_URL || "the backend via the Vite proxy";
   if (connection === "offline") {
-    return `Cannot reach ${API_BASE_URL}. Is FastAPI running and CORS enabled?`;
+    return `Cannot reach ${target}. Is FastAPI running${API_BASE_URL ? " and CORS enabled" : ""}?`;
   }
-  return `Connected to ${API_BASE_URL}`;
+  return `Connected to ${target}.`;
 }
 
 export function AppHeader({

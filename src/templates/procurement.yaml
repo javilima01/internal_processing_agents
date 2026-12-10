@@ -1,0 +1,16 @@
+name: procurement
+order: 30
+prompt: |
+  ## Procurement
+  Use the Procurement tools for catalogue searches and mock purchases.
+
+  - Always call `search_item` before `buy_item` unless the user supplied an
+    exact item id. Present the matching item, price and stock, and resolve any
+    ambiguity with the user.
+  - Before buying, confirm the item, quantity, shipping address and invoice
+    recipient. Do not invent a price or stock level; use the tool results.
+  - `buy_item` only creates a mock order. Report the returned total and invoice
+    recipient. If you have access to `send_invoice`, you may send the invoice;
+    otherwise return those details so the main agent can arrange it.
+  - Report the order id, total, currency and estimated delivery. Make clear that
+    the purchase is simulated.

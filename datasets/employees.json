@@ -1,0 +1,126 @@
+{
+  "company": "5uai",
+  "currency": "EUR",
+  "employees": [
+    {
+      "id": "EMP-001",
+      "name": "Alice Martin",
+      "email": "alice.martin@5uai.com",
+      "department": "Executive",
+      "role": "Chief Executive Officer",
+      "manager_id": null,
+      "location": "Madrid",
+      "start_date": "2021-01-11",
+      "monthly_salary": 9500,
+      "bank_account_last4": "1042"
+    },
+    {
+      "id": "EMP-002",
+      "name": "David Chen",
+      "email": "david.chen@5uai.com",
+      "department": "Engineering",
+      "role": "Chief Technology Officer",
+      "manager_id": "EMP-001",
+      "location": "Madrid",
+      "start_date": "2021-02-01",
+      "monthly_salary": 8200,
+      "bank_account_last4": "7781"
+    },
+    {
+      "id": "EMP-003",
+      "name": "Sara Lopez",
+      "email": "sara.lopez@5uai.com",
+      "department": "Engineering",
+      "role": "Engineering Manager",
+      "manager_id": "EMP-002",
+      "location": "Barcelona",
+      "start_date": "2021-06-14",
+      "monthly_salary": 6800,
+      "bank_account_last4": "3350"
+    },
+    {
+      "id": "EMP-004",
+      "name": "Tom Becker",
+      "email": "tom.becker@5uai.com",
+      "department": "Engineering",
+      "role": "Software Engineer",
+      "manager_id": "EMP-003",
+      "location": "Barcelona",
+      "start_date": "2022-03-07",
+      "monthly_salary": 5200,
+      "bank_account_last4": "4821"
+    },
+    {
+      "id": "EMP-005",
+      "name": "Priya Nair",
+      "email": "priya.nair@5uai.com",
+      "department": "People",
+      "role": "Head of People",
+      "manager_id": "EMP-001",
+      "location": "Madrid",
+      "start_date": "2021-04-19",
+      "monthly_salary": 6500,
+      "bank_account_last4": "9014"
+    },
+    {
+      "id": "EMP-006",
+      "name": "Laura Gomez",
+      "email": "laura.gomez@5uai.com",
+      "department": "People",
+      "role": "People Operations Specialist",
+      "manager_id": "EMP-005",
+      "location": "Madrid",
+      "start_date": "2023-01-16",
+      "monthly_salary": 3800,
+      "bank_account_last4": "2287"
+    },
+    {
+      "id": "EMP-007",
+      "name": "Marco Rossi",
+      "email": "marco.rossi@5uai.com",
+      "department": "Procurement",
+      "role": "Head of Procurement",
+      "manager_id": "EMP-001",
+      "location": "Milan",
+      "start_date": "2021-09-01",
+      "monthly_salary": 6100,
+      "bank_account_last4": "6642"
+    },
+    {
+      "id": "EMP-008",
+      "name": "Emma Wilson",
+      "email": "emma.wilson@5uai.com",
+      "department": "Procurement",
+      "role": "Procurement Specialist",
+      "manager_id": "EMP-007",
+      "location": "Milan",
+      "start_date": "2023-05-02",
+      "monthly_salary": 3900,
+      "bank_account_last4": "5539"
+    },
+    {
+      "id": "EMP-009",
+      "name": "Jonas Weber",
+      "email": "jonas.weber@5uai.com",
+      "department": "Finance",
+      "role": "Chief Financial Officer",
+      "manager_id": "EMP-001",
+      "location": "Berlin",
+      "start_date": "2021-03-15",
+      "monthly_salary": 8000,
+      "bank_account_last4": "8120"
+    },
+    {
+      "id": "EMP-010",
+      "name": "Aisha Khan",
+      "email": "aisha.khan@5uai.com",
+      "department": "Finance",
+      "role": "Finance Analyst",
+      "manager_id": "EMP-009",
+      "location": "Berlin",
+      "start_date": "2024-02-05",
+      "monthly_salary": 4300,
+      "bank_account_last4": "3077"
+    }
+  ]
+}

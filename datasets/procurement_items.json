@@ -1,0 +1,40 @@
+{
+  "currency": "EUR",
+  "items": [
+    {
+      "id": "ITM-001",
+      "name": "Logitech MX 3459 Wireless Mouse",
+      "category": "Computer accessories",
+      "price": 89.99,
+      "stock": 25
+    },
+    {
+      "id": "ITM-002",
+      "name": "Organic Carrots (1 kg)",
+      "category": "Groceries",
+      "price": 1.99,
+      "stock": 120
+    },
+    {
+      "id": "ITM-003",
+      "name": "Oak Conference Table",
+      "category": "Office furniture",
+      "price": 749.0,
+      "stock": 3
+    },
+    {
+      "id": "ITM-004",
+      "name": "Ergonomic Office Chair",
+      "category": "Office furniture",
+      "price": 249.0,
+      "stock": 12
+    },
+    {
+      "id": "ITM-005",
+      "name": "5G Smartphone (256 GB)",
+      "category": "Mobile devices",
+      "price": 899.0,
+      "stock": 6
+    }
+  ]
+}

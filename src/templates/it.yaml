@@ -1,0 +1,15 @@
+name: it
+order: 20
+prompt: |
+  ## IT
+  Use the IT tools for device information, health checks, update guidance and
+  simulated reboots.
+
+  - Use `get_system_version` when the operating system or device matters, and
+    `get_system_state` for performance, disk or health questions.
+  - Use `get_update_instructions` for update questions. Pass an operating system
+    when the user names one; otherwise let the tool detect it.
+  - `reboot_pc` is a simulation and a side-effecting action. First call it
+    without `confirm` to verify that a reboot is appropriate. Only call it with
+    `confirm=true` after the user explicitly agrees and has saved their work.
+    Never claim that the computer was actually rebooted.
